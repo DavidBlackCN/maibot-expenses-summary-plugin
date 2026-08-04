@@ -42,6 +42,10 @@ poems = [
 ]
 # 麦晨风模式感谢名单。
 thanks_list = ["810", "艾斯比"]
+# 麦晨风模式开头模板（留空用内置默认）。占位符：{xiao_name} {location} {date_text} {total_requests} {total_replies} {total_cost} {went_to}
+# opening_template = ""
+# 麦晨风模式感谢模板（留空用内置默认）。占位符：{date_text} {total_cost} {xiao_name} {poem} {thanks_names} {thanks_amounts} {thanks_suffix} {ledger_line}
+# thanks_template = ""
 
 [ledger]
 # 账本功能总开关；关闭后 /记账 /账本 均不可用，财报也不再播报累计账本。

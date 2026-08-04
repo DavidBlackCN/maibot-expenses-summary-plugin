@@ -110,6 +110,16 @@ class FallbackConfig(PluginConfigBase):
         title="麦晨风模式随机诗句",
     )
     thanks_list: list[str] = Field(default=["810", "艾斯比"], title="感谢名单")
+    opening_template: str = Field(
+        default="",
+        title="麦晨风模式开头模板",
+        description="占位符：{xiao_name} {location} {date_text} {total_requests} {total_replies} {total_cost} {went_to}；留空用内置默认",
+    )
+    thanks_template: str = Field(
+        default="",
+        title="麦晨风模式感谢模板",
+        description="占位符：{date_text} {total_cost} {xiao_name} {poem} {thanks_names} {thanks_amounts} {ledger_line}；留空用内置默认",
+    )
 
 
 class LedgerConfig(PluginConfigBase):
@@ -1030,15 +1040,51 @@ def _build_opening(
         xiao_name = fun.xiao_name if fun else random.choice(config.fallback.xiao_names or ["小麦"])
         location = fun.location if fun else random.choice(config.fallback.locations or ["家里"])
         went_to = fun.went_to if fun else _fallback_went_to(config.fallback.locations)
-        return (
-            f"我是{xiao_name}，在{location}向大家汇报今天的运营情况。\n"
-            f"{data.date_text}：模型调用 {data.total_requests} 次，"
-            f"回复 {int(data.total_replies)} 条，成本合计 {data.total_cost:.4f} 元。\n"
-            "详细数据见下图。\n\n"
-            f"{data.date_text}{went_to}"
+        template = str(config.fallback.opening_template or "").strip() or DEFAULT_MAICHENFENG_OPENING
+        return _render_template(
+            template,
+            xiao_name=xiao_name,
+            location=location,
+            date_text=data.date_text,
+            total_requests=data.total_requests,
+            total_replies=int(data.total_replies),
+            total_cost=f"{data.total_cost:.4f}",
+            went_to=went_to,
         )
     template = config.report.default_opening or ReportConfig().default_opening
     return template.replace("{date}", data.date_text)
+
+
+# 麦晨风模式内置默认文案（原版 1.0.2）。配置 fallback.opening_template / thanks_template 可覆盖。
+DEFAULT_MAICHENFENG_OPENING = (
+    "我是{xiao_name}，我在{location}向各位网友兼股东汇报"
+    "{date_text}我在全网的收入情况。\n"
+    "{date_text}收入再次创出历史新高📈✨\n"
+    "我在{date_text}的税前总收入为：0万0元💸。其中：所有收入 0万0元。\n"
+    "除广告收入和带货佣金外，在缴纳了约25%即 0万0元 的个人所得税之后，"
+    "此为系统自动扣除，"
+    "***不🙅‍♀️可🙅‍♀️能🙅‍♀️不🙅‍♀️交*** 😡💢（咬牙切齿😣），"
+    "我的税后总收入为 0万0元🙃。\n\n"
+    "🖕以上为我的收入情况，下面是我的支出情况👇\n\n"
+    "{date_text}{went_to}"
+)
+
+DEFAULT_MAICHENFENG_THANKS = (
+    "所以，{date_text}我的净收入为 -{total_cost} 元 📉😵💫。\n\n"
+    "{xiao_name}一路走来，是因为屏幕前各位群友的支持🤝💛才有了不一样的人生🌟。\n"
+    "{poem} 📜✨\n"
+    "也正是你们的陪伴，给了我笃定前行的勇气💪🕊️。\n"
+    "再次感谢各位群友的支持🙏尤其要感谢 {thanks_names} 的强力支持⚡🔥！\n"
+    "以及所有群员的陪伴❤️ 再次谢谢大家🙇‍♂️🙇‍♀️！"
+)
+
+
+def _render_template(template: str, **values: str) -> str:
+    """替换模板中的 {占位符}，未提供的占位符保留原样。"""
+    result = template
+    for key, value in values.items():
+        result = result.replace("{" + key + "}", str(value))
+    return result
 
 
 def _build_thanks(
@@ -1048,23 +1094,38 @@ def _build_thanks(
 ) -> str:
     xiao_name = fun.xiao_name if fun else random.choice(config.fallback.xiao_names or ["小麦"])
     poem = fun.poem if fun else random.choice(config.fallback.poems or ["谢谢大家。"])
+    template = str(config.fallback.thanks_template or "").strip() or DEFAULT_MAICHENFENG_THANKS
+
     if config.ledger.enabled:
-        special = _ledger_thanks_line()
+        thanks_names_list, thanks_amounts_list = _ledger_thanks_parts()
+        thanks_names = "、".join(thanks_names_list) or "每一位群友"
+        thanks_amounts = "、".join(thanks_amounts_list) or "每一位群友"
+        thanks_suffix = "等" if len(thanks_names_list) > 6 else ""
     else:
-        thanks = "、".join(config.fallback.thanks_list or [])
-        special = f"特别感谢 {thanks} 的投喂🙏\n" if thanks else "感谢每一位群友的投喂🙏\n"
+        names = [
+            str(item).split("：")[0].strip()
+            for item in (config.fallback.thanks_list or [])
+            if str(item).strip()
+        ]
+        thanks_names = "、".join(names) or "每一位群友"
+        thanks_amounts = "、".join(config.fallback.thanks_list or []) or "每一位群友"
+        thanks_suffix = ""
+
     donation, cost, net = _ledger_summary()
     ledger_line = ""
     if config.ledger.enabled and (donation > 0 or cost > 0):
         ledger_line = f"📊 累计账本：投喂 {donation:.2f} 元，开销 {cost:.2f} 元，净收入 {net:+.2f} 元。\n\n"
-    return (
-        "以上就是今天的财报。\n\n"
-        "模型账单日积月累，钱包确实有点吃紧，全靠群友们的投喂续命，"
-        "一块两块不嫌少，都是撑下去的动力～\n\n"
-        f"{ledger_line}"
-        f"{poem}\n"
-        f"{special}"
-        "谢谢大家！"
+
+    return _render_template(
+        template,
+        date_text=data.date_text,
+        total_cost=f"{data.total_cost:.4f}",
+        xiao_name=xiao_name,
+        poem=poem,
+        thanks_names=thanks_names,
+        thanks_amounts=thanks_amounts,
+        thanks_suffix=thanks_suffix,
+        ledger_line=ledger_line,
     )
 
 
@@ -1095,11 +1156,11 @@ def _save_ledger(ledger: dict[str, Any]) -> None:
     _ledger_path().write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _ledger_thanks_line() -> str:
-    """生成贡献榜（感谢名单）：
+def _ledger_thanks_parts() -> tuple[list[str], list[str]]:
+    """生成贡献榜：
     - 累计投喂 TOP3 保底（长期贡献者不掉榜）
     - 最近 3 天（今天/明天/后天窗口）内投喂过的人必定上榜，按窗口内金额降序优先展示
-    - 金额展示累计贡献总额"""
+    返回 (名字列表, 名字+累计金额列表)；空账本时两个都是 []。"""
     ledger = _load_ledger()
     window_start = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
     cumulative: dict[str, float] = {}
@@ -1113,14 +1174,21 @@ def _ledger_thanks_line() -> str:
                 window_amount[note] = window_amount.get(note, 0.0) + amt
 
     if not cumulative:
-        return "感谢每一位群友的投喂🙏\n"
+        return [], []
 
     top3 = [name for name, _ in sorted(cumulative.items(), key=lambda kv: -kv[1])[:3]]
     recent = sorted(window_amount, key=lambda name: -window_amount[name])
     ordered = list(dict.fromkeys([*recent, *top3]))
-    names = "、".join(f"{name} {cumulative[name]:.2f} 元" for name in ordered)
-    suffix = "等" if len(ordered) > 6 else ""
-    return f"特别感谢 {names}{suffix} 的投喂🙏\n"
+    amounts = [f"{name} {cumulative[name]:.2f} 元" for name in ordered]
+    return ordered, amounts
+
+
+def _ledger_thanks_line() -> str:
+    names, amounts = _ledger_thanks_parts()
+    if not names:
+        return "感谢每一位群友的投喂🙏\n"
+    suffix = "等" if len(names) > 6 else ""
+    return f"特别感谢 {'、'.join(amounts)}{suffix} 的投喂🙏\n"
 
 
 def _record_today_cost(cost: float) -> None:
