@@ -99,7 +99,7 @@ class SchedulerConfig(PluginConfigBase):
 class FallbackConfig(PluginConfigBase):
     xiao_names: list[str] = Field(default=["小麦"], title="麦晨风模式小名")
     locations: list[str] = Field(
-        default=["KFC", "卧室", "广州塔", "下水道"],
+        default=["家里", "图书馆", "教室", "自习室"],
         title="麦晨风模式地点",
     )
     poems: list[str] = Field(
@@ -110,6 +110,11 @@ class FallbackConfig(PluginConfigBase):
         title="麦晨风模式随机诗句",
     )
     thanks_list: list[str] = Field(default=["810", "艾斯比"], title="感谢名单")
+
+
+class LedgerConfig(PluginConfigBase):
+    enabled: bool = Field(default=True, title="账本功能总开关")
+    admin_only: bool = Field(default=True, title="记账命令仅管理员可用")
 
 
 # BGM support is temporarily disabled since 1.0.1 because the current sdk2.x
@@ -129,6 +134,7 @@ class ExpensesSummaryConfig(PluginConfigBase):
     permission: PermissionConfig = Field(default_factory=PermissionConfig, title="权限")
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig, title="定时发送")
     fallback: FallbackConfig = Field(default_factory=FallbackConfig, title="麦晨风素材")
+    ledger: LedgerConfig = Field(default_factory=LedgerConfig, title="账本")
     # audio: AudioConfig = Field(default_factory=AudioConfig, title="音频")
 
 
@@ -238,7 +244,7 @@ class ExpensesSummaryPlugin(MaiBotPlugin):
 
     @Tool(
         name="expenses_summary",
-        description="生成并发送今日模型调用次数与成本财报，可用于公开收入、财务总结、麦晨风风格汇报等场景。",
+        description="生成并发送今日模型调用次数与成本财报，可用于公开收入、财务总结、趣味汇报等场景。",
     )
     async def expenses_tool(
         self,
@@ -263,13 +269,108 @@ class ExpensesSummaryPlugin(MaiBotPlugin):
             "metadata": {"pause_execution": sent},
         }
 
+    @Command(
+        name="ledger_record",
+        description="记录一笔群友投喂，如 /记账 71 抹茶味兽兽",
+        pattern=r"^/(?:记账|投喂)(?:\s+(?P<amount>[0-9]+(?:\.[0-9]+)?)(?:\s+(?P<note>.*))?)?$",
+    )
+    async def ledger_record_command(
+        self,
+        ctx: Any = None,
+        message: Any = None,
+        stream_id: Optional[str] = None,
+        chat_stream: Any = None,
+        *_args: Any,
+        **kwargs: Any,
+    ) -> tuple[bool, str, bool]:
+        target_stream_id = _first_present(
+            stream_id,
+            _get_stream_id(ctx),
+            _get_stream_id(message),
+            _get_stream_id(chat_stream),
+            _get_stream_id(kwargs),
+        )
+        config = self._get_config()
+        if not config.ledger.enabled:
+            response = "账本功能未启用"
+            await _send_command_response(self.ctx, response, target_stream_id)
+            return True, response, True
+        if config.ledger.admin_only and not _is_admin(config, ctx, message, kwargs):
+            response = "记账命令仅管理员可用"
+            await _send_command_response(self.ctx, response, target_stream_id)
+            return True, response, True
+
+        amount, note = _extract_ledger_args(message, kwargs)
+        if amount is None:
+            response = "用法：/记账 <金额> [备注]，如 /记账 71 抹茶味兽兽"
+            await _send_command_response(self.ctx, response, target_stream_id)
+            return True, response, True
+
+        donation, cost, net = _record_donation(amount, note)
+        response = (
+            f"已记账：{amount:.2f} 元{('（' + note + '）') if note else ''}。"
+            f"累计投喂 {donation:.2f} 元，累计开销 {cost:.2f} 元，净收入 {net:+.2f} 元。"
+        )
+        await _send_command_response(self.ctx, response, target_stream_id)
+        return True, response, True
+
+    @Command(
+        name="ledger_show",
+        description="查看累计账本",
+        pattern=r"^/(?:账本|查账)$",
+    )
+    async def ledger_show_command(
+        self,
+        ctx: Any = None,
+        message: Any = None,
+        stream_id: Optional[str] = None,
+        chat_stream: Any = None,
+        *_args: Any,
+        **kwargs: Any,
+    ) -> tuple[bool, str, bool]:
+        target_stream_id = _first_present(
+            stream_id,
+            _get_stream_id(ctx),
+            _get_stream_id(message),
+            _get_stream_id(chat_stream),
+            _get_stream_id(kwargs),
+        )
+        config = self._get_config()
+        if not config.ledger.enabled:
+            response = "账本功能未启用"
+            await _send_command_response(self.ctx, response, target_stream_id)
+            return True, response, True
+        donation, cost, net = _ledger_summary()
+        ledger = _load_ledger()
+        today = datetime.now().strftime("%Y-%m-%d")
+        day = ledger.get("records", {}).get(today, {})
+        today_donations = day.get("donations", [])
+        today_cost = day.get("cost", 0.0)
+        today_donation = sum(float(item.get("amount", 0) or 0) for item in today_donations)
+        lines = [
+            f"📊 累计账本：投喂 {donation:.2f} 元，开销 {cost:.2f} 元，净收入 {net:+.2f} 元",
+            f"今日开销 {today_cost:.2f} 元，今日投喂 {today_donation:.2f} 元",
+        ]
+        if today_donations:
+            lines.append(
+                "今日明细：" + "；".join(
+                    f"{(item.get('note') or '匿名')} {float(item.get('amount', 0) or 0):.2f} 元"
+                    for item in today_donations
+                )
+            )
+        response = "\n".join(lines)
+        await _send_command_response(self.ctx, response, target_stream_id)
+        return True, response, True
+
     async def _send_report(self, ctx: Any, stream_id: Optional[str] = None) -> bool:
         config = self._get_config()
         mode = _normalize_mode(config.report.mode)
         data = await _collect_report_data(ctx)
-        image = await _render_report_image(ctx, data, mode, config.report.title)
+        _record_today_cost(data.total_cost)
+        image = await _render_report_image(ctx, data, mode, config.report.title, ledger_enabled=config.ledger.enabled)
         fun = await _generate_fun_elements(ctx, config) if mode == REPORT_MODE_MAICHENFENG else None
-        nodes = _build_forward_nodes(data, image, mode, config, fun)
+        nickname = await _resolve_bot_nickname(ctx) or "麦麦"
+        nodes = _build_forward_nodes(data, image, mode, config, fun, nickname=nickname)
         if config.report.use_forward_message:
             sent = await _send_forward(ctx, nodes, stream_id)
         else:
@@ -319,6 +420,18 @@ class ExpensesSummaryPlugin(MaiBotPlugin):
         return config or self._fallback_config
 
 
+async def _resolve_bot_nickname(ctx: Any) -> str:
+    try:
+        config_get = _get_path(ctx, "config.get")
+        if callable(config_get):
+            value = await _maybe_await(config_get("bot.nickname", ""))
+            if value:
+                return str(value).strip()
+    except Exception:
+        pass
+    return ""
+
+
 async def _collect_report_data(ctx: Any) -> ReportData:
     local = _resolve_statistics_api(ctx)
     if local is None:
@@ -366,7 +479,7 @@ async def _generate_fun_elements(ctx: Any, config: ExpensesSummaryConfig) -> Fun
     configured_xiao_name = _pick_configured_text(config.fallback.xiao_names, "小麦")
     fallback = FunElements(
         xiao_name=configured_xiao_name,
-        location=random.choice(config.fallback.locations or ["KFC"]),
+        location=random.choice(config.fallback.locations or ["家里"]),
         went_to=_fallback_went_to(config.fallback.locations),
         poem=random.choice(config.fallback.poems or ["谢谢大家。"]),
     )
@@ -377,12 +490,12 @@ async def _generate_fun_elements(ctx: Any, config: ExpensesSummaryConfig) -> Fun
         return fallback
 
     prompt = (
-        "为麦晨风风格的模型调用财报生成三个短素材，只输出 JSON，不要解释。\n"
+        "为模型调用财报生成三个短素材，只输出 JSON，不要解释。\n"
         "字段必须是：location、went_to、poem。\n"
-        "location: 一个荒诞但不冒犯的汇报地点。\n"
-        "went_to: 按“我去了：地点、地点、地点、地点 回复群员信息📱。”格式输出，地点尽量不重复，可以带 emoji。\n"
-        "poem: 一句40字以内的诗句、歌词、台词或短句。\n"
-        "示例：{\"location\":\"KFC\",\"went_to\":\"我去了：火星🚀、深海🐙、KFC🍗、自宅卧室😴 回复群员信息📱。\",\"poem\":\"月落乌啼霜满天，江枫渔火对愁眠。\"}"
+        "location: 一个普通日常的地点（如家里、图书馆、教室），不要夸张。\n"
+        "went_to: 按“我去了：地点、地点、地点、地点 回复群员信息。”格式输出，地点用普通日常地点，不要浮夸。\n"
+        "poem: 一句40字以内朴实温和的短句。\n"
+        "示例：{\"location\":\"图书馆\",\"went_to\":\"我去了：图书馆、教室、实验室、宿舍 回复群员信息。\",\"poem\":\"今天也是认真的一天。\"}"
     )
     try:
         llm_task = _get_llm_task(config)
@@ -558,7 +671,7 @@ def _pick_configured_text(values: list[str], fallback: str) -> str:
 def _fallback_went_to(locations: list[str]) -> str:
     choices = list(dict.fromkeys(str(item).strip() for item in (locations or []) if str(item).strip()))
     if not choices:
-        choices = ["KFC", "卧室", "广州塔", "下水道"]
+        choices = ["家里", "图书馆", "教室", "自习室"]
     picked = random.sample(choices, k=min(4, len(choices)))
     return f"我去了：{'、'.join(picked)} 回复群员信息📱。"
 
@@ -672,8 +785,8 @@ def _merge_model_stats(
     return [item for item in merged.values() if item.requests or item.replies or item.cost]
 
 
-async def _render_report_image(ctx: Any, data: ReportData, mode: str, title: str) -> Any:
-    html_doc = _build_report_html(data, mode, title)
+async def _render_report_image(ctx: Any, data: ReportData, mode: str, title: str, ledger_enabled: bool = True) -> Any:
+    html_doc = _build_report_html(data, mode, title, ledger_enabled=ledger_enabled)
     renderer = _get_path(ctx, "render")
     html2png = getattr(renderer, "html2png", None)
     if callable(html2png):
@@ -692,15 +805,28 @@ async def _render_report_image(ctx: Any, data: ReportData, mode: str, title: str
     return html_doc
 
 
-def _build_report_html(data: ReportData, mode: str, title: str) -> str:
+def _build_report_html(data: ReportData, mode: str, title: str, ledger_enabled: bool = True) -> str:
     is_fun = mode == REPORT_MODE_MAICHENFENG
-    page_title = "麦晨风公开收入财报" if is_fun else title
-    subtitle = "不可以不交，但成本可以公开" if is_fun else "今日 0 点至当前的模型调用概览"
+    page_title = "今日模型调用财报" if is_fun else title
+    subtitle = "今日 0 点至当前的模型调用概览" if is_fun else "今日 0 点至当前的模型调用概览"
     rows = data.model_costs or [ModelCost(name="暂无模型记录")]
     max_cost = max([item.cost for item in rows] + [0.01])
     body_rows = "\n".join(
         _model_row_html(item, max_cost) for item in rows[:12]
     )
+
+    ledger_block = ""
+    net_footer = f"净收入：-{data.total_cost:.4f} 元。"
+    if ledger_enabled:
+        donation, cost, net = _ledger_summary()
+        if donation > 0 or cost > 0:
+            ledger_block = f"""
+  <div class="ledger-strip">
+    <div class="ledger-item"><div class="ledger-label">累计投喂</div><div class="ledger-value">{donation:.2f} 元</div></div>
+    <div class="ledger-item"><div class="ledger-label">累计开销</div><div class="ledger-value">{cost:.2f} 元</div></div>
+    <div class="ledger-item"><div class="ledger-label">净收入</div><div class="ledger-value">{net:+.2f} 元</div></div>
+  </div>"""
+        net_footer = f"净收入：{net:+.2f} 元（累计投喂 {donation:.2f} 元，累计开销 {cost:.2f} 元）。"
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -817,6 +943,28 @@ h1 {{
   font-size: 22px;
   color: #52605f;
 }}
+.ledger-strip {{
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 18px;
+  margin: 34px 0 0;
+  background: #0f766e;
+  border-radius: 10px;
+  padding: 20px 24px;
+}}
+.ledger-item {{
+  text-align: center;
+}}
+.ledger-label {{
+  font-size: 20px;
+  color: #cfe8e5;
+}}
+.ledger-value {{
+  margin-top: 6px;
+  font-size: 34px;
+  font-weight: 700;
+  color: #ffffff;
+}}
 </style>
 </head>
 <body>
@@ -828,12 +976,13 @@ h1 {{
   </section>
   <section class="metrics">
     <div class="metric"><div class="label">累计请求</div><div class="value">{data.total_requests}</div></div>
-    <div class="metric"><div class="label">回复消息</div><div class="value">{data.total_replies}</div></div>
+    <div class="metric"><div class="label">回复消息</div><div class="value">{int(data.total_replies)}</div></div>
     <div class="metric"><div class="label">回复成本</div><div class="value">{data.total_cost:.4f} 元</div></div>
   </section>
   <div class="section-title">各模型回复成本</div>
   {body_rows}
-  <div class="footer">净收入：-{data.total_cost:.4f} 元。{"数据已经公开，股东请审阅。" if is_fun else "数据来自 MaiBot 本地统计接口。"}</div>
+  {ledger_block}
+  <div class="footer">{net_footer} {"数据来自 MaiBot 本地统计接口。" if is_fun else "数据来自 MaiBot 本地统计接口。"}</div>
 </main>
 </body>
 </html>"""
@@ -860,15 +1009,15 @@ def _build_forward_nodes(
     mode: str,
     config: ExpensesSummaryConfig,
     fun: Optional[FunElements] = None,
+    nickname: str = "麦麦",
 ) -> list[dict[str, Any]]:
     opening = _build_opening(data, mode, config, fun)
-    nodes = [
-        _make_forward_node("text", opening),
-        _image_node(image),
+    thanks = _build_thanks(data, config, fun)
+    return [
+        _make_forward_node("text", opening, nickname=nickname),
+        _image_node(image, nickname=nickname),
+        _make_forward_node("text", thanks, nickname=nickname),
     ]
-    if mode == REPORT_MODE_MAICHENFENG:
-        nodes.append(_make_forward_node("text", _build_thanks(data, config, fun)))
-    return nodes
 
 
 def _build_opening(
@@ -879,18 +1028,13 @@ def _build_opening(
 ) -> str:
     if mode == REPORT_MODE_MAICHENFENG:
         xiao_name = fun.xiao_name if fun else random.choice(config.fallback.xiao_names or ["小麦"])
-        location = fun.location if fun else random.choice(config.fallback.locations or ["KFC"])
+        location = fun.location if fun else random.choice(config.fallback.locations or ["家里"])
         went_to = fun.went_to if fun else _fallback_went_to(config.fallback.locations)
         return (
-            f"我是{xiao_name}，我在{location}向各位网友兼股东汇报"
-            f"{data.date_text}我在全网的收入情况。\n"
-            f"{data.date_text}收入再次创出历史新高📈✨\n"
-            f"我在{data.date_text}的税前总收入为：0万0元💸。其中：所有收入 0万0元。\n"
-            "除广告收入和带货佣金外，在缴纳了约25%即 0万0元 的个人所得税之后，"
-            "此为系统自动扣除，"
-            "***不🙅‍♀️可🙅‍♀️能🙅‍♀️不🙅‍♀️交*** 😡💢（咬牙切齿😣），"
-            "我的税后总收入为 0万0元🙃。\n\n"
-            "🖕以上为我的收入情况，下面是我的支出情况👇\n\n"
+            f"我是{xiao_name}，在{location}向大家汇报今天的运营情况。\n"
+            f"{data.date_text}：模型调用 {data.total_requests} 次，"
+            f"回复 {int(data.total_replies)} 条，成本合计 {data.total_cost:.4f} 元。\n"
+            "详细数据见下图。\n\n"
             f"{data.date_text}{went_to}"
         )
     template = config.report.default_opening or ReportConfig().default_opening
@@ -904,33 +1048,167 @@ def _build_thanks(
 ) -> str:
     xiao_name = fun.xiao_name if fun else random.choice(config.fallback.xiao_names or ["小麦"])
     poem = fun.poem if fun else random.choice(config.fallback.poems or ["谢谢大家。"])
-    thanks = "、".join(config.fallback.thanks_list or [])
-    special = f"再次感谢各位群友的支持🙏尤其要感谢 {thanks} 两位的强力支持⚡🔥！\n" if thanks else "再次感谢各位群友的支持🙏\n"
+    if config.ledger.enabled:
+        special = _ledger_thanks_line()
+    else:
+        thanks = "、".join(config.fallback.thanks_list or [])
+        special = f"特别感谢 {thanks} 的投喂🙏\n" if thanks else "感谢每一位群友的投喂🙏\n"
+    donation, cost, net = _ledger_summary()
+    ledger_line = ""
+    if config.ledger.enabled and (donation > 0 or cost > 0):
+        ledger_line = f"📊 累计账本：投喂 {donation:.2f} 元，开销 {cost:.2f} 元，净收入 {net:+.2f} 元。\n\n"
     return (
-        f"所以，{data.date_text}我的净收入为 -{data.total_cost:.4f} 元 📉😵💫。\n\n"
-        f"{xiao_name}一路走来，是因为屏幕前各位群友的支持🤝💛才有了不一样的人生🌟。\n"
-        f"{poem} 📜✨\n"
-        "也正是你们的陪伴，给了我笃定前行的勇气💪🕊️。\n"
+        "以上就是今天的财报。\n\n"
+        "模型账单日积月累，钱包确实有点吃紧，全靠群友们的投喂续命，"
+        "一块两块不嫌少，都是撑下去的动力～\n\n"
+        f"{ledger_line}"
+        f"{poem}\n"
         f"{special}"
-        "以及所有群员的陪伴❤️ 再次谢谢大家🙇‍♂️🙇‍♀️！"
+        "谢谢大家！"
     )
 
 
-def _make_forward_node(segment_type: str, content: str) -> dict[str, Any]:
+# --------------------------------------------------------------------------- #
+# 账本（JSON 记账）
+# --------------------------------------------------------------------------- #
+
+LEDGER_FILENAME = "ledger.json"
+
+
+def _ledger_path() -> Path:
+    path = Path(__file__).resolve().parent / "data" / LEDGER_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _load_ledger() -> dict[str, Any]:
+    path = _ledger_path()
+    if not path.exists():
+        return {"version": 1, "records": {}}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"version": 1, "records": {}}
+
+
+def _save_ledger(ledger: dict[str, Any]) -> None:
+    _ledger_path().write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _ledger_thanks_line() -> str:
+    """生成贡献榜（感谢名单）：
+    - 累计投喂 TOP3 保底（长期贡献者不掉榜）
+    - 最近 3 天（今天/明天/后天窗口）内投喂过的人必定上榜，按窗口内金额降序优先展示
+    - 金额展示累计贡献总额"""
+    ledger = _load_ledger()
+    window_start = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
+    cumulative: dict[str, float] = {}
+    window_amount: dict[str, float] = {}
+    for day_key, day in ledger.get("records", {}).items():
+        for item in day.get("donations", []):
+            note = str(item.get("note") or "").strip() or "匿名"
+            amt = float(item.get("amount", 0) or 0)
+            cumulative[note] = cumulative.get(note, 0.0) + amt
+            if str(day_key) >= window_start:
+                window_amount[note] = window_amount.get(note, 0.0) + amt
+
+    if not cumulative:
+        return "感谢每一位群友的投喂🙏\n"
+
+    top3 = [name for name, _ in sorted(cumulative.items(), key=lambda kv: -kv[1])[:3]]
+    recent = sorted(window_amount, key=lambda name: -window_amount[name])
+    ordered = list(dict.fromkeys([*recent, *top3]))
+    names = "、".join(f"{name} {cumulative[name]:.2f} 元" for name in ordered)
+    suffix = "等" if len(ordered) > 6 else ""
+    return f"特别感谢 {names}{suffix} 的投喂🙏\n"
+
+
+def _record_today_cost(cost: float) -> None:
+    if not cost or cost <= 0:
+        return
+    try:
+        ledger = _load_ledger()
+        today = datetime.now().strftime("%Y-%m-%d")
+        day = ledger["records"].setdefault(today, {"cost": 0.0, "donations": []})
+        day["cost"] = round(float(cost), 4)
+        _save_ledger(ledger)
+    except Exception:
+        pass
+
+
+def _record_donation(amount: float, note: str = "") -> tuple[float, float, float]:
+    try:
+        ledger = _load_ledger()
+        today = datetime.now().strftime("%Y-%m-%d")
+        day = ledger["records"].setdefault(today, {"cost": 0.0, "donations": []})
+        day["donations"].append(
+            {
+                "amount": round(float(amount), 2),
+                "note": note,
+                "at": datetime.now().strftime("%H:%M"),
+            }
+        )
+        _save_ledger(ledger)
+    except Exception:
+        pass
+    return _ledger_summary(ledger)
+
+
+def _ledger_summary(ledger: Optional[dict[str, Any]] = None) -> tuple[float, float, float]:
+    ledger = ledger or _load_ledger()
+    total_cost = 0.0
+    total_donation = 0.0
+    for day in ledger.get("records", {}).values():
+        total_cost += float(day.get("cost", 0.0) or 0.0)
+        for item in day.get("donations", []):
+            total_donation += float(item.get("amount", 0.0) or 0.0)
+    return total_donation, total_cost, total_donation - total_cost
+
+
+def _extract_ledger_args(message: Any, kwargs: dict[str, Any]) -> tuple[Optional[float], str]:
+    amount_raw = (
+        _get_path(kwargs, "amount")
+        or _get_path(kwargs, "matched_groups.amount")
+        or _get_path(kwargs, "groups.amount")
+    )
+    note = (
+        _get_path(kwargs, "note")
+        or _get_path(kwargs, "matched_groups.note")
+        or _get_path(kwargs, "groups.note")
+    )
+    if amount_raw is None:
+        content = ""
+        for path in ("message.content", "content", "text", "raw_message"):
+            content = _get_path(kwargs, path) or _get_path(message, path)
+            if isinstance(content, str) and content.strip():
+                break
+        match = re.search(r"/(?:记账|投喂)\s+([0-9]+(?:\.[0-9]+)?)(?:\s+(.*))?", content or "")
+        if match:
+            amount_raw = match.group(1)
+            note = (match.group(2) or "").strip()
+    if not amount_raw:
+        return None, str(note or "").strip()
+    try:
+        return float(amount_raw), str(note or "").strip()
+    except (TypeError, ValueError):
+        return None, str(note or "").strip()
+
+
+def _make_forward_node(segment_type: str, content: str, nickname: str = "麦麦") -> dict[str, Any]:
     return {
         "user_id": "0",
-        "nickname": "麦麦",
+        "nickname": nickname,
         "segments": [{"type": segment_type, "content": content}],
     }
 
 
-def _image_node(image: Any) -> dict[str, Any]:
+def _image_node(image: Any, nickname: str = "麦麦") -> dict[str, Any]:
     image_base64 = _extract_image_base64(image)
     if image_base64:
-        return _make_forward_node("image", image_base64)
+        return _make_forward_node("image", image_base64, nickname=nickname)
     if isinstance(image, str) and image.lstrip().startswith("<!doctype"):
-        return _make_forward_node("text", image)
-    return _make_forward_node("text", "图片生成失败，无法展示财报图。")
+        return _make_forward_node("text", image, nickname=nickname)
+    return _make_forward_node("text", "图片生成失败，无法展示财报图。", nickname=nickname)
 
 
 def _extract_image_base64(image: Any) -> str:

@@ -1,0 +1,13 @@
+# 运行时生成 / 私有配置
+config.toml
+config_back/
+
+# 账本数据（私有）
+data/
+
+# 备份文件
+*.bak-*
+
+# Python
+__pycache__/
+*.pyc
