@@ -1,146 +1,43 @@
-# maibot-expenses-summary-plugin - 麦麦财务总结
+# 麦麦财务总结
 
-一个 MaiBot 1.0.9+ / sdk2.6.0+ 插件，使用最新版本sdk新增的 `self.ctx.statistics` 能力代理，统计当天模型调用次数、回复量和回复成本，并生成财报文本与图片。
+查询这台 MaiBot 的模型调用量、Token 和估算费用。可以直接发命令，也可以授权麦麦在聊天里回答“这周和上周同期比，多花了多少”。
 
-## 功能
+![使用虚构数据生成的财报](image/财报.png)
 
-- 统计今日模型请求、回复和成本
-- 支持 `/expenses` 和 `/今日财报` 指令立即生成财报
-- 支持作为 Tool 被麦麦主动调用
-- 支持“默认”和“麦晨风”两种财报模式
-- 支持管理员命令在线切换财报模式
-- 支持合并转发消息或普通消息发送
-- 使用 HTML 渲染图片展示累计请求次数、回复成本和各模型回复成本
-- 可选定时发送
+## 安装与授权
 
-## 财报模式
+适用于 MaiBot 1.4.11 至 1.5.0，使用 maibot-plugin-sdk 2.24.0。将解压后的插件目录放在当前 Bot 实例的 `plugins/` 下，确认目录内直接包含 `plugin.py` 和 `_manifest.json`。同一个插件只保留一份，启动后在 WebUI 配置。Runner 管理实际配置，仓库中的 [config.example.toml](config.example.toml) 只展示默认值。
 
-### 默认模式
+默认用 MaiIdentity 核对管理员。独立安装时将 `access.source` 设为 `local`，在 `access.admins` 填入管理员 QQ 号字符串。仅填写名单不会切换授权方式。管理员需要能与 Bot 私聊，身份查询失败或无法确认会话时不发送数据。
 
-默认模式文案偏正常，适合日常查看成本。默认情况下：
+## 先看一份财报
 
-1. 第一条消息：今日财报开头语
-2. 第二条消息：图片，包含累计请求、回复消息、回复成本、各模型成本
+| QQ 命令 | 时间范围与用途 |
+| --- | --- |
+| `/今日财报` 或 `/expenses` | 今天零点至现在 |
+| `/昨日财报` | 昨天一整天 |
+| `/七日财报` | 今天之前的七个完整自然日 |
+| `/本周财报` | 本周一零点至现在 |
+| `/财报会话` | 仅管理员私聊可取当前会话 ID，供问答授权使用 |
 
-默认模式第一条文本可通过 `report.default_opening` 修改，支持 `{date}` 占位符。
+默认只对管理员私聊开放。私聊列出费用最高的八个模型。将群号字符串加入 `report.groups` 后，该群所有人都能请求**整台实例**的汇总，包括其他会话产生的用量。群命令省略模型名和简评。插件无法拆出单个用户或群的费用。
 
-### 麦晨风模式
+费用取自宿主本地统计，受模型单价、统计覆盖范围和保留时间影响。先核对各模型单价是否采用相同币种，再选 `report.unit`（本机计价单位、元、美元），修改单位不会换汇。滚动查询达到 50 个模型时只报明细小计，隐藏占比、费用变化和简评。没有调用、记录费用为零、查询失败会分别提示。最终扣款请查平台账单。
 
-让你的麦麦化身“户晨风本风”，每天用咬牙切齿的语气公开处刑自己（并顺带感谢股东）：
+## 聊天问答和简评
 
-1. 第一条消息：麦晨风风格开头语
-2. 第二条消息：图片，包含累计请求、回复消息、回复成本、各模型成本
-3. 第三条消息：感谢文案
+1. 用管理员私聊发 `/财报会话`，将返回的完整 ID 填入 `report.tool_sessions`，保存后重新加载插件。这里不能填 QQ 号。
+2. 需要群聊问答时，先核对 `report.groups`，再开 `report.group_tool`。更改问答范围后重新加载插件，范围不一致时暂停问答。
+3. 询问“昨天调用了几次”“本周同期用量变了多少”。宿主模型可选择 `expenses_summary`，按今天、昨天、近七个完整日或本周查询。比较时仅使用两段对应的完整小时。当前还没有完整小时时请稍后再试。
 
-## 指令
+工具只向当前聊天模型返回统计结果，由它组织回答，插件不会另发一条消息。`report.tool_models` 默认关闭。开启后所有获准问答的会话都可获取模型名称、费用排名及指定模型费用，调用量与 Token 仍是全机统计。
 
-```text
-/expenses
-/今日财报
-```
+如需在管理员私聊财报上加一句话，开启 `report.commentary`。每次生成有效财报会通过 `report.task`（默认 `utils`）额外请求一次模型，可能计费。只传调用次数、Token 与费用汇总。插件回填数值，简评超时或格式不符时仅发送统计。问答和简评可分别开启。
 
-管理员可切换模式：
+## 图片和定时发送
 
-```text
-/财报模式 默认
-/财报模式 麦晨风
-/expensesmode default
-/expensesmode maichenfeng
-```
+`display.mode` 默认 `image`，`display.theme` 可选 `light` 或 `dark`。图片由宿主本地渲染，需可用的浏览器及中文字体。渲染失败时改发文字，也可直接选 `text`。图片已经交给宿主后，即使结果不明也不会再发一遍文字。
 
-`/财报模式` 和 `/expensesmode` 始终仅管理员可用。管理员通过 `permission.admins` 配置 QQ 号。
+`schedule.enabled` 默认关闭。启用后按宿主本地时间 `schedule.time`（默认 09:00）发送。`schedule.private_ids` 填管理员 QQ 号字符串，先与 Bot 建立私聊。只向能唯一匹配的会话发送，同一会话每天最多尝试一次。错过时间、被拦截或送达状态不明都不自动补发。
 
-## 配置
-
-仓库提供 `config.example.toml`，可作为默认配置参考。主要配置如下：
-
-```toml
-[plugin]
-config_version = "1.0.2"
-
-[report]
-mode = "default"
-title = "今日模型调用财报"
-llm_task = "utils"
-use_forward_message = true
-default_opening = "{date}模型调用财报已生成，以下是今日请求次数、回复量与模型成本汇总。"
-
-[permission]
-query_admin_only = false
-admins = []
-
-[scheduler]
-enabled = false
-time = "23:30"
-group_ids = []
-private_ids = []
-
-[fallback]
-xiao_names = ["小麦"]
-locations = ["KFC", "卧室", "广州塔", "下水道"]
-poems = [
-  "How do you do, you like me and I like you.",
-  "Shut up! I read this inside the book I read before."
-]
-thanks_list = ["810", "艾斯比"]
-
-# BGM 音频功能自 1.0.1 起暂停启用：当前 sdk2.x 暂未提供 send.audio 能力。
-```
-
-`report.use_forward_message = true` 时使用合并转发消息发送；设为 `false` 时会按普通消息逐条发送文本和图片。
-
-`report.llm_task` 用于配置麦晨风模式生成地点、“我去了……”和诗句时使用的任务名，插件会通过 SDK 公共接口 `ctx.llm.generate(..., model=report.llm_task)` 调用，默认使用 `utils`。小名不会交给 LLM 生成，只会从 `fallback.xiao_names` 中选择。
-
-`permission.query_admin_only = true` 时，`/expenses` 和 `/今日财报` 仅管理员可用；模式切换命令始终仅管理员可用。
-
-`scheduler.enabled = true` 时会按 `scheduler.time` 每天定时发送。`scheduler.group_ids` 填 QQ 群号，`scheduler.private_ids` 填私聊 QQ 号，插件会通过 `ctx.chat.get_stream_by_group_id()` / `ctx.chat.get_stream_by_user_id()` 解析目标会话后发送。
-
-## Tool
-
-麦麦在需要“生成今日财报”“公开模型调用成本”“麦晨风式收入汇报”等场景下可以调用 `expenses_summary`。
-
-## 安装
-
-将插件目录放入 MaiBot 的插件目录，确认 `_manifest.json` 与 `plugin.py` 位于同一目录后重启 MaiBot。
-
-## 兼容性
-
-- MaiBot 最低版本：`1.0.9`
-- SDK 版本：`2.6`
-
-插件使用 `ctx.statistics.local.*` 获取统计数据，使用 `ctx.render.html2png()` 生成图片。合并转发模式使用 `ctx.send.forward()`，普通消息模式使用 `ctx.send.text()` 和 `ctx.send.image()`。
-
-统计口径：MaiBot 统计 API 的 `days` 参数表示最近 N 天数据；插件会使用小时粒度趋势数据，并按本地日期过滤为当天 0 点至当前时间，避免新的一天继续计入前一日的 24H 数据。
-
-## 更新日志
-
-### 1.0.2
-
-- 精简 manifest 统计能力声明，移除顶层 `statistics` 和 `statistics.local`，仅保留实际使用的方法级能力。
-- 修复定时发送目标解析逻辑，按 QQ 群号/QQ 号解析会话后发送定时财报。
-
-### 1.0.1
-
-- 暂停启用麦晨风模式下的 BGM 音频发送功能。
-- 移除 `send.audio` 能力声明，避免当前 sdk2.x 无该能力时加载或审查失败。
-- 从默认配置示例中移除 `[audio]` 配置节，后续 SDK 提供公共音频发送能力后再恢复。
-
-### 1.0.0
-
-- 移植到 MaiBot 1.0.9+ 与 sdk2.6.0+。
-- 新增默认模式与麦晨风模式。
-- 新增合并转发消息/普通消息发送配置。
-- 新增 `/expenses`、`/今日财报` 查询命令。
-- 新增 `/财报模式`、`/expensesmode` 管理员模式切换命令。
-- 新增管理员列表与查询命令权限配置。
-- 新增 `config.example.toml` 默认配置示例。
-- 使用 `ctx.statistics.local.*` 统计当天模型调用与成本，按本地日期过滤当天 0 点后的小时数据。
-- 使用 `ctx.llm.generate(..., model=report.llm_task)` 生成麦晨风模式短素材。
-- 使用 HTML 转图片展示累计请求、回复消息、回复成本和各模型回复成本。
-
-## 鸣谢
-
-[Kmaj1st/expenses_summary](https://github.com/Kmaj1st/expenses_summary) - 一个 MaiBot 插件，让你的麦麦化身“户晨风本风”，每天用咬牙切齿的语气公开处刑自己（并顺带感谢股东），麦晨风模式取自此插件。
-
-## 许可证
-MIT
+定时财报统计昨天。`schedule.group_ids` 只接受同时列在 `report.groups` 中的群。使用 MaiTogether 时还需允许财务总结插件在目标群后台发送。
