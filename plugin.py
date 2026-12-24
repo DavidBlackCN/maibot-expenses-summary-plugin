@@ -7,32 +7,35 @@ from typing import Literal
 
 from maibot_sdk import Command, Field, PluginConfigBase, Tool
 
-from .finance_runtime import Access, Card, Display, Plugin, ReportPlugin, Row, Schedule, routes
+from .finance_runtime import Card, ChatSettings, Plugin, PrivateSettings, ReportPlugin, Row, routes
 from .usage import PERIODS, amount, collect, comparison
 
 
-class Report(PluginConfigBase):
-    __ui_label__ = "财报与问答"
+class Report(ChatSettings):
     unit: Literal["本机计价单位", "元", "美元"] = Field("本机计价单位", json_schema_extra={"label": "模型单价的单位"}, description="只改变显示，不换汇。")
-    commentary: bool = Field(False, json_schema_extra={"label": "为管理员财报生成简评"}, description="每份报告额外调用一次模型，仅提供汇总数值。")
+    details: Literal["named", "anonymous", "summary"] = Field("named", json_schema_extra={"label": "财报明细"}, description="named 显示模型名，anonymous 用当期排名代替模型名，summary 只显示汇总。")
+    limit: int = Field(8, ge=1, le=12, json_schema_extra={"label": "最多展示的模型数"})
+    commentary: bool = Field(False, json_schema_extra={"label": "生成简评"}, description="每份报告额外调用一次模型，仅提供汇总数值。")
     task: str = Field("utils", json_schema_extra={"label": "简评模型任务"}, min_length=1, max_length=80)
-    groups: list[str] = Field(default_factory=list, json_schema_extra={"label": "可查询本机摘要的 QQ 群号"}, description="群内所有人都能查看本机用量和估算费用。")
-    tool_sessions: list[str] = Field(default_factory=list, json_schema_extra={"label": "启用问答的私聊会话 ID"}, description="管理员私聊发送 /财报会话 获取。修改后重新加载插件。")
-    group_tool: bool = Field(False, json_schema_extra={"label": "在上述群聊启用摘要问答"}, description="修改后重新加载插件。")
-    tool_models: bool = Field(False, json_schema_extra={"label": "问答可见模型名称与费用"}, description="所有获准使用问答的会话都会看到排行榜。")
+    tool: bool = Field(False, json_schema_extra={"label": "启用用量问答"}, description="将整台实例的统计交给聊天模型。变更范围后重新加载插件。")
+    tool_models: bool = Field(True, json_schema_extra={"label": "问答包含财报明细"}, description="沿用财报的模型名显示设置。关闭后问答只提供汇总。")
 
 
-class Daily(Schedule):
-    __ui_label__ = "每日财报"
-    group_ids: list[str] = Field(default_factory=list, json_schema_extra={"label": "接收昨日摘要的群号"}, description="还须在摘要授权群中。")
+class Private(PrivateSettings, Report):
+    __ui_label__ = "私聊"
+    tool_sessions: list[str] = Field(default_factory=list, json_schema_extra={"label": "问答的私聊会话 ID"}, description="授权私聊发送 /财报会话 获取，供宿主核对实际会话。")
+
+
+class Group(Report):
+    __ui_label__ = "群聊"
+    enabled: bool = Field(False, json_schema_extra={"label": "启用群聊"}, description="获准群的所有成员都能查看整台实例的用量和费用。")
+    tool_groups: list[str] = Field(default_factory=list, json_schema_extra={"label": "黑名单模式下开放问答的群号"}, description="宿主要求明确授权工具。白名单模式直接使用名单内群号。")
 
 
 class ExpensesConfig(PluginConfigBase):
     plugin: Plugin = Field(default_factory=Plugin, title="插件")
-    access: Access = Field(default_factory=Access, title="管理员")
-    report: Report = Field(default_factory=Report, title="财报与问答")
-    display: Display = Field(default_factory=Display, title="卡片")
-    schedule: Daily = Field(default_factory=Daily, title="每日财报")
+    private: Private = Field(default_factory=Private, title="私聊")
+    group: Group = Field(default_factory=Group, title="群聊")
 
 
 async def comment(ctx, usage, settings):
@@ -54,7 +57,7 @@ async def comment(ctx, usage, settings):
         bare = text
         for key in values:
             bare = bare.replace(key, "")
-        if re.search(r"[\d零〇一二三四五六七八九十百千万亿两元￥$%{}<>\r\n]|余额|同比|环比|昨天|因为|涨|降|翻倍|多花|少花", bare):
+        if re.search(r"[\d零〇一二三四五六七八九十百千万亿两元￥$%{}<>\r\n]|估算|账单|余额|同比|环比|昨天|因为|涨|降|翻倍|多花|少花", bare):
             return ""
         for key, value in values.items():
             text = text.replace(key, value)
@@ -67,48 +70,65 @@ def model_name(label):
     return re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff._:/+-]", "_", label)[:64]
 
 
-def facts(usage, unit, details):
+def facts(usage, settings, *, model=""):
     subtitle = f"{usage.calls:,} 次调用 · {usage.tokens:,} Token"
     rows = []
-    if details:
-        for label, value in usage.ranked()[:8]:
-            percent = float(100 * value / usage.cost) if usage.reliable else None
-            rows.append(Row(model_name(label), amount(value, unit),
-                            state=f"{percent:.1f}%" if percent is not None else "", share=percent))
-    footer = "仅含本机记录，实际费用以平台账单为准"
+    notes = []
+    if settings.details != "summary":
+        ranked = [r for r in usage.ranked() if not model or r.name == model]
+        if len(ranked) > settings.limit:
+            notes.append(f"共 {len(ranked)} 个模型，列出前 {settings.limit} 个")
+        for index, item in enumerate(ranked[:settings.limit], 1):
+            name = model_name(item.name) if settings.details == "named" else f"模型 {index:02d}"
+            percent = float(100 * item.cost / usage.cost) if usage.reliable and item.cost is not None else None
+            calls = "—" if item.calls is None else f"{item.calls:,}"
+            tokens = "—" if item.tokens is None else f"{item.tokens:,}"
+            value = "—" if item.cost is None else amount(item.cost, settings.unit)
+            if settings.unit == "本机计价单位":
+                value = value.removesuffix(" 本机计价单位")
+            rows.append(Row(name, value, f"{calls} 次 · {tokens} Token",
+                            state=f"费用占比 {percent:.1f}%" if percent is not None else "", share=percent))
     if usage.limited:
-        footer = "滚动窗口达到 50 个模型，费用可能不完整，调用量与 Token 另行统计"
-    elif len(usage.costs) > 8 and details:
-        footer = "明细仅列前八，估算含其他模型 · " + footer
-    return subtitle, rows, footer
+        notes.append("滚动统计已达 50 个模型，费用仅为小计，缺失项用 — 表示")
+    notes.append("费用按本机记录估算，实际以平台账单为准")
+    return subtitle, rows, "。".join(notes) + "。"
+
+
+TOOL = dict(description="只读查询本机模型开销、请求数、Token 和同期变化。不能查个人或单群费用、平台余额。只根据结果回答。",
+            platforms=["qq"], parameters={"type": "object", "properties": {
+                "period": {"type": "string", "enum": list(PERIODS), "description": "今天、昨日、近七个完整日或本周"},
+                "compare": {"type": "boolean", "description": "比较上一对应时段的完整小时"},
+                "model": {"type": "string", "description": "可选，查询获准展示的模型用量和费用"},
+            }, "additionalProperties": False})
 
 
 class ExpensesSummaryPlugin(ReportPlugin):
     config_model = ExpensesConfig
 
-    def tool_scope(self):
-        cfg = self.config.report
-        scopes = [s for s in cfg.tool_sessions if s and s == s.strip() and not s.isdigit() and not s.startswith("qq:")]
-        if cfg.group_tool:
-            scopes.extend("qq:" + g for g in cfg.groups if re.fullmatch(r"[1-9][0-9]{4,19}", g))
-        return sorted(set(scopes))
+    def tool_scope(self, group):
+        cfg = self.settings_for(group)
+        if not cfg.enabled or not cfg.tool:
+            return []
+        if group:
+            ids = cfg.ids if cfg.list_mode == "whitelist" else cfg.tool_groups
+            return sorted({"qq:" + g for g in ids if re.fullmatch(r"[1-9][0-9]{4,19}", g) and cfg.permits(g)})
+        return sorted({s for s in cfg.tool_sessions if s and s == s.strip() and not s.isdigit() and not s.startswith("qq:")})
 
     def get_components(self):
-        # The Host checks these against the actual session before merging LLM arguments.
         items = super().get_components()
-        self.registered_scope = self.tool_scope() if self.get_plugin_config_data() else []
+        self.registered_scopes = {}
+        # Host checks the real chat type and session before accepting model-supplied arguments.
         for item in list(items):
-            if item["name"] == "expenses_summary":
-                if not self.registered_scope:
-                    items.remove(item)
-                else:
-                    item["allowed_session"] = self.registered_scope.copy()
+            if item["name"] not in ("expenses_summary", "expenses_summary_private"):
+                continue
+            group = item["name"] == "expenses_summary"
+            scope = self.tool_scope(group) if self.get_plugin_config_data() else []
+            if scope:
+                self.registered_scopes[group] = scope
+                item["allowed_session"] = scope.copy()
+            else:
+                items.remove(item)
         return items
-
-    async def allowed(self, route):
-        if route.group:
-            return route.target in self.config.report.groups
-        return await super().allowed(route)
 
     @Command("expenses", pattern=r"^/(?:expenses|今日财报|昨日财报|七日财报|本周财报|财报会话)$",
              description="查看本机模型调用与费用")
@@ -117,7 +137,7 @@ class ExpensesSummaryPlugin(ReportPlugin):
 
     async def command_card(self, text, route):
         if text == "/财报会话" and not route.group:
-            return Card("当前管理员私聊", "仅供本机配置", "会话 ID", route.stream, "", [],
+            return Card("当前授权私聊", "仅供本机配置", "会话 ID", route.stream, "", [],
                         "将此 ID 填入问答的私聊会话名单后重载插件。", text_only=True)
         period = {"/昨日财报": "yesterday", "/七日财报": "seven_days", "/本周财报": "week"}.get(text, "today")
         return await self.make_card(period, datetime.now(), route.group, {})
@@ -126,7 +146,7 @@ class ExpensesSummaryPlugin(ReportPlugin):
         return await self.make_card("yesterday", now, group, cards)
 
     async def make_card(self, period, now, group, cache):
-        settings = self.config.report
+        settings = self.settings_for(group)
         if "snapshot" not in cache:
             try:
                 cache["snapshot"], = await collect(self.ctx.statistics.local, period, now)
@@ -136,44 +156,65 @@ class ExpensesSummaryPlugin(ReportPlugin):
         title = PERIODS[period] + "模型开销"
         if usage is None:
             return Card(title, "本机统计", "查询未完成", "暂无可靠数据", "请稍后再查", [], "未按零费用计算")
-        subtitle, rows, footer = facts(usage, settings.unit, not group)
-        note = "" if group else await comment(self.ctx, usage, settings)
+        subtitle, rows, footer = facts(usage, settings)
+        note = await comment(self.ctx, usage, settings)
+        if usage.calls and usage.cost:
+            value = amount(usage.cost, settings.unit).removesuffix(" " + settings.unit)
+            return Card(title, usage.period, "明细小计" if usage.limited else "总费用",
+                        value, subtitle, rows, footer, note, unit=settings.unit)
         return Card(title, usage.period, "本机记录", usage.summary(settings.unit), subtitle, rows, footer, note)
 
-    @Tool("expenses_summary", description="只读查询本机模型开销、请求数、Token、费用排名和同期变化。不能查个人或单群费用、平台余额。只根据结果回答，不推测原因。",
-          platforms=["qq"], parameters={"type": "object", "properties": {
-              "period": {"type": "string", "enum": list(PERIODS), "description": "今天、昨日、近七个完整日或本周"},
-              "compare": {"type": "boolean", "description": "比较上一对应时段的完整小时"},
-              "model": {"type": "string", "description": "可选，查询指定模型标识的费用"},
-          }, "additionalProperties": False})
-    async def expenses_tool(self, period="today", compare=False, model="", **kwargs):
+    @Tool("expenses_summary", chat_scope="group", **TOOL)
+    async def expenses_tool(self, **kwargs):
+        return await self.answer(True, kwargs)
+
+    @Tool("expenses_summary_private", chat_scope="private", visibility="visible", **TOOL)
+    async def private_tool(self, **kwargs):
+        return await self.answer(False, kwargs)
+
+    async def answer(self, group, args):
+        period, compare, model = args.get("period", "today"), args.get("compare", False), args.get("model", "")
         denied = {"success": False, "error": "此会话未开放用量问答或授权已变更"}
         rev = self.revision
-        scopes = self.tool_scope()
-        if not self.active or not scopes or scopes != getattr(self, "registered_scope", None):
+        scopes = self.tool_scope(group)
+        if not self.active or not scopes or scopes != getattr(self, "registered_scopes", {}).get(group):
             return denied
         if (not isinstance(period, str) or period not in PERIODS or type(compare) is not bool
                 or not isinstance(model, str) or len(model) > 128):
             return {"success": False, "error": "请使用支持的时段与模型名"}
         try:
-            matches = [r for r in await routes(self.ctx) if r.stream == kwargs.get("stream_id")]
+            available = await routes(self.ctx)
+            matches = [r for r in available if r.stream == args.get("stream_id")]
             if len(matches) != 1:
                 return denied
             route = matches[0]
-            if ("qq:" + route.target if route.group else route.stream) not in scopes or not await self.allowed(route):
+            if route.group != group or ("qq:" + route.target if group else route.stream) not in scopes:
                 return denied
-            settings = self.config.report
-            if model and not settings.tool_models:
+            if not await self.allowed(route):
+                return denied
+            settings = self.settings_for(group)
+            if not group:
+                # Private tool registrations use opaque session IDs. Never keep a revoked
+                # session in a shared scope that can request another member's stream.
+                for session in scopes:
+                    if session == route.stream:
+                        continue
+                    found = [r for r in available if r.stream == session]
+                    if len(found) != 1 or found[0].group or not await self.allowed(found[0]):
+                        return denied
+            show_models = settings.tool_models and settings.details != "summary"
+            if model and (not show_models or settings.details != "named"):
                 return {"success": False, "error": "问答未开放模型明细"}
             snapshots = await collect(self.ctx.statistics.local, period, datetime.now(), compare)
-            lines = ["本机统计，费用按本机配置的单价估算。"]
+            lines = []
             for usage in snapshots:
-                subtitle, _, footer = facts(usage, settings.unit, settings.tool_models)
+                display = settings if show_models else settings.model_copy(update={"details": "summary"})
+                subtitle, rows, footer = facts(usage, display, model=model)
                 lines.append(f"{usage.period} · {usage.summary(settings.unit)} · {subtitle}。{footer}")
-                if settings.tool_models:
-                    ranking = [(key, v) for key, v in usage.ranked() if not model or key == model]
-                    lines.append("费用明细：" + ("，".join(model_name(k) + " " + amount(v, settings.unit)
-                                 for k, v in ranking[:8]) or "无匹配的正费用明细"))
+                if show_models:
+                    lines.extend(f"{r.name} · {r.note} · {r.value}" for r in rows)
+                    if model and not rows:
+                        lines.append("未找到该模型的用量明细")
             if compare:
                 lines.append(comparison(*snapshots, settings.unit))
             if rev != self.revision or not await self.allowed(route) or rev != self.revision:

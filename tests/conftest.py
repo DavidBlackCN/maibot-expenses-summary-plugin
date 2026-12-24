@@ -22,5 +22,6 @@ def host(tmp_path):
              paths=NS(data_dir=tmp_path), logger=Mock(), llm=NS(generate=AsyncMock()))
     item = plugin.create_plugin()
     item.set_plugin_config(item.get_default_config())
+    item.config.private.ids = ["10001"]
     item._set_context(ctx)
     return item, ctx, row

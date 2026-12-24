@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "id": "davidblackcn.maibot-expenses-summary-plugin",
   "name": "麦麦财务总结插件",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "查询本机模型用量与估算费用，生成财报和可选简评。",
   "author": {
     "name": "DavidBlackCN",

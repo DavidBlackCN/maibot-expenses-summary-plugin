@@ -31,17 +31,25 @@ def amount(value, unit):
 
 
 @dataclass(frozen=True)
+class ModelUsage:
+    name: str
+    calls: int | None
+    tokens: int | None
+    cost: Decimal | None
+
+
+@dataclass(frozen=True)
 class Usage:
     start: datetime
     end: datetime
     calls: int
     tokens: int
-    costs: dict[str, Decimal]
+    models: list[ModelUsage]
     limited: bool
 
     @property
     def cost(self):
-        return sum(self.costs.values(), Decimal(0))
+        return sum((row.cost for row in self.models if row.cost is not None), Decimal(0))
 
     @property
     def period(self):
@@ -54,12 +62,15 @@ class Usage:
     def summary(self, unit):
         if not self.calls:
             return "暂无调用记录"
+        if self.limited:
+            return "明细小计 " + amount(self.cost, unit)
         if not self.cost:
             return "记录费用为零，请核对单价"
-        return ("明细小计 " if self.limited else "估算 ") + amount(self.cost, unit)
+        return amount(self.cost, unit)
 
     def ranked(self):
-        return sorted(self.costs.items(), key=lambda item: (-item[1], item[0]))
+        return sorted(self.models, key=lambda row: (row.cost is None, -(row.cost or 0),
+                                                    -(row.tokens or 0), -(row.calls or 0), row.name))
 
 
 def totals(series, window):
@@ -81,28 +92,43 @@ def totals(series, window):
     return result
 
 
+def by_model(series, window, *, integer=False):
+    # The host assigns keys separately for each ranking. Join on the original label.
+    result = {}
+    for key, value in totals(series, window).items():
+        label = series["labels_by_key"][key]
+        if not isinstance(label, str) or not label or (integer and int(value) != value):
+            raise ValueError("模型统计无效")
+        result[label] = result.get(label, 0) + (int(value) if integer else value)
+    return result
+
+
 async def collect(local, period, now, compare=False):
     windows = bounds(period, now, compare)
-    # Top-N is selected before day filtering, over the whole rolling interval.
     days = (now.date() - windows[-1][0].date()).days + 1
     async with asyncio.timeout(8):
-        tokens, costs = await asyncio.gather(
+        totals_series, costs, requests, tokens = await asyncio.gather(
             local.token_trend(days=days, bucket="hour", group_by=""),
-            local.model_trend(days=days, bucket="hour", metric="cost", top_models=50),
+            *(local.model_trend(days=days, bucket="hour", metric=metric, top_models=50)
+              for metric in ("cost", "request", "token")),
         )
-    limited = len(costs["values_by_key"]) >= 50
+    # Each metric has its own rolling top 50. Missing values are unknown, not zero.
+    limited = any(len(series["values_by_key"]) >= 50 for series in (costs, requests, tokens))
     result = []
     for window in windows:
-        counts = totals(tokens, window)
+        counts = totals(totals_series, window)
         count, total = counts["request_count"], counts["total_tokens"]
         if int(count) != count or int(total) != total:
             raise ValueError("调用量无效")
-        models = {}
-        for key, value in totals(costs, window).items():
-            if value:
-                label = costs["labels_by_key"][key]
-                models[label] = models.get(label, Decimal(0)) + value
-        if (models and not count) or (count and not costs["timestamps"]):
+        fees = by_model(costs, window)
+        calls = by_model(requests, window, integer=True)
+        usage = by_model(tokens, window, integer=True)
+        models = [ModelUsage(name, calls.get(name), usage.get(name), fees.get(name))
+                  for name in fees.keys() | calls.keys() | usage.keys()
+                  if fees.get(name) or calls.get(name) or usage.get(name)]
+        if ((models and not count) or (count and not costs["timestamps"])
+                or (not limited and (fees.keys() != calls.keys() or fees.keys() != usage.keys()
+                                     or sum(calls.values()) != count or sum(usage.values()) != total))):
             raise ValueError("统计尚未同步")
         result.append(Usage(*window, int(count), int(total), models, limited))
     return result

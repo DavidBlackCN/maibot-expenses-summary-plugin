@@ -1,26 +1,40 @@
 [plugin]
 enabled = true
-config_version = "2.0.0"
+config_version = "2.1.0"
 
-[access]
-source = "identity"
-admins = []
-
-[report]
-unit = "本机计价单位"
-commentary = false
-task = "utils"
-groups = []
-tool_sessions = []
-group_tool = false
-tool_models = false
-
-[display]
+[private]
+enabled = true
+list_mode = "whitelist"
+ids = []
 mode = "image"
 theme = "light"
-
-[schedule]
-enabled = false
+daily = false
 time = "09:00"
-private_ids = []
-group_ids = []
+recipients = []
+unit = "本机计价单位"
+details = "named"
+limit = 8
+commentary = false
+task = "utils"
+tool = false
+tool_models = true
+admin_only = true
+tool_sessions = []
+
+[group]
+enabled = false
+list_mode = "whitelist"
+ids = []
+mode = "image"
+theme = "light"
+daily = false
+time = "09:00"
+recipients = []
+unit = "本机计价单位"
+details = "named"
+limit = 8
+commentary = false
+task = "utils"
+tool = false
+tool_models = true
+tool_groups = []
